@@ -49,7 +49,7 @@ export const LEGACY_MODULE_NAME = 'edit-paste-image';
 export const DEBUG_PREFIX = '[ImagePlus] ';
 
 /** Reported in the console and the settings drawer; kept in step with manifest.json. */
-export const EXTENSION_VERSION = '1.16.3';
+export const EXTENSION_VERSION = '1.16.4';
 
 /** Hard cap for a single pasted image (25 MB). */
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -4335,6 +4335,12 @@ function rescueStripMediaParts(messages, isTurnPart) {
             content.push(part);
         }
         if (content.length === 0) {
+            // The last message must survive: a request that ends without it is a
+            // request the backend answers with nothing at all. Its pictures may go,
+            // but the turn itself stays.
+            if (index === messages.length - 1) {
+                kept.push(Object.assign({}, message, { content: [{ type: 'text', text: '' }] }));
+            }
             continue;
         }
         if (content.length === message.content.length) {
@@ -4609,6 +4615,41 @@ function rescueInjectInit(init, turnParts, opts) {
         turnPayloads.add(rescuePartPayload(part));
     }
     const lastUser = rescueLastUserIndex(messages);
+    // Without a readable chat there is no way to say which picture is this turn's,
+    // so nothing is allowed to be cut: a wrong guess here sends a request with no
+    // picture at all, and the backend answers that with an empty reply. Scrubbing
+    // is still safe, because it only removes text the preset stringified by mistake.
+    // The same holds for a turn that carries no picture at all: most turns are text
+    // only, and a feature that edits those requests has no business touching them.
+    if (options.knownTurn === false || parts.length === 0) {
+        let scrubbedOnly = 0;
+        const cleaned = [];
+        for (const message of messages) {
+            const scrubbedMessage = rescueScrubMessage(message);
+            if (scrubbedMessage !== message) {
+                scrubbedOnly += 1;
+            }
+            if (Array.isArray(scrubbedMessage.content) && scrubbedMessage.content.length === 0) {
+                continue;
+            }
+            cleaned.push(scrubbedMessage);
+        }
+        RESCUE_STATE.rewrite = {
+            removed: 0,
+            scrubbed: scrubbedOnly,
+            attached: 0,
+            strip,
+            resend,
+            turn: 0,
+            skipped: options.knownTurn === false ? 'unreadable-chat' : 'no-picture',
+        };
+        if (scrubbedOnly === 0) {
+            return init;
+        }
+        return Object.assign({}, init, {
+            body: JSON.stringify(Object.assign({}, payload, { messages: cleaned })),
+        });
+    }
     // A picture belongs to this turn when its bytes say so. Only when this turn is
     // known to carry no picture at all does position speak instead: whatever sits on
     // the last user message is then the only candidate, and cutting it would drop
@@ -4634,7 +4675,7 @@ function rescueInjectInit(init, turnParts, opts) {
             }
         }
     }
-    if (strip && otherParts > 0 && turnInBody === 0 && (!resend || parts.length === 0)) {
+    if (strip && otherParts > 0 && turnInBody === 0 && !resend) {
         hintRescueSplit();
         return init;
     }
@@ -4775,7 +4816,8 @@ async function runMediaRescue(originalFetch, input, init) {
             // A preset may also stringify the picture away before the body exists,
             // and then the request itself proves nothing. The saved chat still names
             // this turn's files, so it decides whether the turn is worth repairing.
-            chatCarried = !carried && rescueTurnFromChat().length > 0;
+            const chatTurn = rescueTurnFromChat();
+            chatCarried = !carried && Array.isArray(chatTurn) && chatTurn.length > 0;
         }
     } catch (error) {
         usable = false;
@@ -4791,7 +4833,9 @@ async function runMediaRescue(originalFetch, input, init) {
     // then the prompt holds no image part to capture at all. The chat entry still
     // knows the file names, so read them from there; the stash captured at prompt
     // time is only the fallback, and that one has to be fresh.
-    let parts = rescueTurnFromChat();
+    const chatTurn = rescueTurnFromChat();
+    const knownTurn = Array.isArray(chatTurn);
+    let parts = knownTurn ? chatTurn : [];
     const fromChat = parts.length > 0;
     if (!fromChat && RESCUE_STATE.parts.length > 0) {
         if (age > RESCUE_TTL_MS) {
@@ -4800,11 +4844,10 @@ async function runMediaRescue(originalFetch, input, init) {
             parts = RESCUE_STATE.parts;
         }
     }
-    // `chat` is the saved chat: in a brand-new chat the picture of this turn may
-    // not be written back yet, so the total can never be smaller than the turn.
-    if (parts.length === 0) {
-        parts = rescueBodyTurnParts(init.body);
-    }
+    // Nothing is picked up from the request itself: the body may already be the
+    // rebuilt one, and a picture sitting on its last user message is as likely to be
+    // history as this turn's. When the turn is unknown the body is left alone, so a
+    // text-only turn costs the reader nothing.
     // The inlined bytes are this turn's identity, not only its payload: even with
     // 补图 off they are what tells the strip which picture the request may keep, and
     // a preset is free to hand the same picture over as a path or as base64.
@@ -4819,7 +4862,7 @@ async function runMediaRescue(originalFetch, input, init) {
     let nextInit = init;
     try {
         RESCUE_STATE.rewrite = null;
-        nextInit = rescueInjectInit(init, parts, { strip, resend, originalParts });
+        nextInit = rescueInjectInit(init, parts, { strip, resend, originalParts, knownTurn });
         if (RESCUE_STATE.rewrite) {
             turn = RESCUE_STATE.rewrite.turn === undefined
                 ? RESCUE_STATE.rewrite.attached
@@ -4861,7 +4904,16 @@ async function runMediaRescue(originalFetch, input, init) {
             log('shape debug failed', debugError);
         }
     }
-    RESCUE_STATE.last = { at: Date.now(), age, parts: parts.length, all, turn };
+    RESCUE_STATE.last = {
+        at: Date.now(),
+        age,
+        parts: parts.length,
+        all,
+        turn,
+        skipped: RESCUE_STATE.rewrite && RESCUE_STATE.rewrite.skipped
+            ? RESCUE_STATE.rewrite.skipped
+            : '',
+    };
     RESCUE_STATE.parts = [];
     RESCUE_STATE.at = 0;
     showRescueStatus(all, turn);
@@ -4920,13 +4972,15 @@ function rescueChatMediaParts(message) {
  * The newest user message is the turn: if it carries pictures they are the ones
  * to send, if it carries none this turn has no pictures — an older turn's media
  * must never be picked up here.
- * @returns {Array} media parts, or an empty array
+ * @returns {Array|null} media parts; an empty array when the turn has none, null
+ *   when the chat could not be read at all (then nothing may be cut, because the
+ *   turn's own pictures cannot be told apart from history)
  */
 function rescueTurnFromChat() {
     const ctx = safeContext();
     const chat = ctx && Array.isArray(ctx.chat) ? ctx.chat : null;
     if (!chat) {
-        return [];
+        return null;
     }
     for (let index = chat.length - 1; index >= 0; index -= 1) {
         const message = chat[index];
@@ -4935,7 +4989,7 @@ function rescueTurnFromChat() {
         }
         return rescueChatMediaParts(message);
     }
-    return [];
+    return null;
 }
 
 /** Puts the one-line report just above the input box. */
