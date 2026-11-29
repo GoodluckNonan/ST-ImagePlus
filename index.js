@@ -4469,6 +4469,53 @@ function rescueMessageHasContent(message) {
 }
 
 /**
+ * Whether the request is a tool-call request built by a preset.
+ *
+ * A preset that drives a game through function calling rebuilds the body into
+ * assistant tool_calls + tool results (or Gemini functionCall parts). Those
+ * messages are a state machine: appending a user message, or pulling media out
+ * of them, breaks the call/result pairing and the model answers with another
+ * call or with nothing. The rescue must not touch such a request at all.
+ * @param {Array} messages
+ * @returns {boolean}
+ */
+function rescueHasToolFlow(messages) {
+    const toolTypes = new Set([
+        'functionCall', 'functionResponse', 'tool_call', 'tool_result',
+        'tool_use', 'tool_response',
+    ]);
+    for (const message of messages) {
+        if (!message || typeof message !== 'object') {
+            continue;
+        }
+        if (message.role === 'tool' || message.role === 'function') {
+            return true;
+        }
+        if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+            return true;
+        }
+        if (Array.isArray(message.content)) {
+            for (const part of message.content) {
+                if (!part || typeof part !== 'object') {
+                    continue;
+                }
+                if (toolTypes.has(part.type)) {
+                    return true;
+                }
+                if (part.functionCall || part.functionResponse
+                    || part.tool_call || part.tool_result) {
+                    return true;
+                }
+            }
+        } else if (message.content && typeof message.content === 'object'
+            && (message.content.functionCall || message.content.functionResponse)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Scrubs every message and keeps the list from ever losing its last entry.
  *
  * A scrub can empty a content array, and a request whose last message vanished is
@@ -4740,6 +4787,22 @@ function rescueInjectInit(init, turnParts, opts) {
             body: JSON.stringify(Object.assign({}, payload, { messages: cleaned.messages })),
         });
     };
+    // A preset that drives the turn through function calling owns the message
+    // list: it has assistant tool_calls and tool results that must stay paired.
+    // Rewriting that list is how a picture rescue turns a normal reply into a
+    // blank one, so a tool request is forwarded exactly as the preset built it.
+    if (rescueHasToolFlow(messages)) {
+        RESCUE_STATE.rewrite = {
+            removed: 0,
+            scrubbed: 0,
+            attached: 0,
+            strip,
+            resend,
+            turn: 0,
+            skipped: 'tool-flow',
+        };
+        return init;
+    }
     // Without a readable chat there is no way to say which picture is this turn's,
     // so nothing is allowed to be cut: a wrong guess here sends a request with no
     // picture at all, and the backend answers that with an empty reply. Scrubbing
@@ -4977,6 +5040,28 @@ function rescueBodyMediaCount(bodyText) {
 }
 
 /**
+ * Every media part the outgoing body carries, wherever the preset left it.
+ * A rebuilt request can move this turn's picture onto an earlier or assistant
+ * message; then `rescueBodyTurnParts` sees nothing and a strip-all would cut the
+ * only picture. Deduped, history filtering is the caller's job.
+ * @param {string} bodyText the JSON body of the outgoing request
+ * @returns {Array} media parts, deduped
+ */
+function rescueBodyMediaParts(bodyText) {
+    try {
+        const payload = JSON.parse(bodyText);
+        const messages = payload && Array.isArray(payload.messages) ? payload.messages : [];
+        const parts = [];
+        for (const message of messages) {
+            parts.push(...rescueMediaPartsOf(message));
+        }
+        return rescueDedupeParts(parts);
+    } catch (error) {
+        return [];
+    }
+}
+
+/**
  * The fetch wrapper itself.
  *
  * Everything except one generation request is forwarded with the exact argument
@@ -5054,7 +5139,10 @@ async function runMediaRescue(originalFetch, input, init) {
         // Only a payload the history does not know can be the picture the chat has
         // not written back yet.
         const historyPayloads = rescueHistoryPayloads();
-        const bodyParts = rescueBodyTurnParts(init.body)
+        // Wherever the preset left it: last user, an earlier user, or even an
+        // assistant message. A strip-all may only run once we know what to put
+        // back, otherwise the request goes out with no picture at all.
+        const bodyParts = rescueBodyMediaParts(init.body)
             .filter((part) => !historyPayloads.has(rescuePartPayload(part)));
         if (bodyParts.length > 0) {
             parts = bodyParts;
