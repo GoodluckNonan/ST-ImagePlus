@@ -49,7 +49,7 @@ export const LEGACY_MODULE_NAME = 'edit-paste-image';
 export const DEBUG_PREFIX = '[ImagePlus] ';
 
 /** Reported in the console and the settings drawer; kept in step with manifest.json. */
-export const EXTENSION_VERSION = '1.16.4';
+export const EXTENSION_VERSION = '1.16.5';
 
 /** Hard cap for a single pasted image (25 MB). */
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -4440,6 +4440,109 @@ function rescueScrubMessage(message) {
     return changed ? Object.assign({}, message, { content }) : message;
 }
 
+/** Whether a message still has words of its own (media does not count). */
+function rescueMessageHasText(message) {
+    if (!message) {
+        return false;
+    }
+    if (typeof message.content === 'string') {
+        return message.content.trim() !== '';
+    }
+    if (!Array.isArray(message.content)) {
+        return false;
+    }
+    for (const part of message.content) {
+        if (part && part.type === 'text' && typeof part.text === 'string'
+            && part.text.trim() !== '') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Whether a message would still carry anything a model can read. */
+function rescueMessageHasContent(message) {
+    if (rescueMessageHasText(message)) {
+        return true;
+    }
+    return rescueMediaPartsOf(message).length > 0;
+}
+
+/**
+ * Scrubs every message and keeps the list from ever losing its last entry.
+ *
+ * A scrub can empty a content array, and a request whose last message vanished is
+ * answered with nothing at all. The last entry therefore survives with an empty
+ * text part, which is valid JSON and still lets the backend see a turn.
+ * @param {Array} messages
+ * @returns {{messages: Array, scrubbed: number}}
+ */
+function rescueScrubMessages(messages) {
+    const out = [];
+    let scrubbed = 0;
+    for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
+        const cleaned = rescueScrubMessage(message);
+        if (cleaned !== message) {
+            scrubbed += 1;
+        }
+        if (Array.isArray(cleaned.content) && cleaned.content.length === 0) {
+            if (index === messages.length - 1) {
+                out.push(Object.assign({}, cleaned, {
+                    content: [{ type: 'text', text: '' }],
+                }));
+            }
+            continue;
+        }
+        out.push(cleaned);
+    }
+    if (out.length === 0 && messages.length > 0) {
+        out.push(messages[messages.length - 1]);
+    }
+    return { messages: out, scrubbed };
+}
+
+/**
+ * The last check before a rewritten request leaves: it must still look like a
+ * request the backend can answer.
+ *
+ * The backend returns an empty reply when a generation request carries no user
+ * turn or no content at all, and that is exactly what an over-eager strip can
+ * produce. When this says no, the original body is sent instead of a broken one.
+ * @param {Array} before the body as built
+ * @param {Array} after the rewritten body
+ * @param {Set<string>} turnPayloads payloads known to belong to this turn
+ * @param {number} turnExpected how many of those the rewritten body should retain
+ * @returns {boolean}
+ */
+function rescueRequestUsable(before, after, turnPayloads, turnExpected) {
+    if (!Array.isArray(after) || after.length === 0) {
+        return false;
+    }
+    const beforeLast = rescueLastUserIndex(before);
+    const afterLast = rescueLastUserIndex(after);
+    if (beforeLast >= 0 && afterLast < 0) {
+        return false;
+    }
+    if (afterLast >= 0 && !rescueMessageHasContent(after[afterLast])) {
+        return false;
+    }
+    if (turnExpected > 0) {
+        let kept = 0;
+        for (const message of after) {
+            for (const part of rescueMediaPartsOf(message)) {
+                if (turnPayloads.has(rescuePartPayload(part))) {
+                    kept += 1;
+                }
+            }
+        }
+        if (kept === 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * Rewrites a generation body into the strict shape this feature promises: every
  * media part out of every message, then this turn's parts onto the last user
@@ -4602,109 +4705,138 @@ function rescueInjectInit(init, turnParts, opts) {
     const strip = options.strip !== false;
     const resend = options.resend !== false;
     const originals = Array.isArray(options.originalParts) ? options.originalParts : parts;
+    // The prompt-ready event may already hold this turn's pictures in the form
+    // the host inlined them (often recompressed, so not byte-identical to the
+    // chat's file). Those payloads still identify the turn, so they may be kept.
+    const promptParts = Array.isArray(options.knownParts) ? options.knownParts : [];
+    const turnCount = Number.isInteger(options.turnCount)
+        ? options.turnCount
+        : Math.max(parts.length, originals.length, promptParts.length);
     const payload = JSON.parse(init.body);
-    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.messages)) {
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.messages)
+        || payload.messages.length === 0) {
         return init;
     }
     const messages = payload.messages;
     const turnPayloads = new Set();
-    for (const part of parts) {
-        turnPayloads.add(rescuePartPayload(part));
-    }
-    for (const part of originals) {
-        turnPayloads.add(rescuePartPayload(part));
-    }
-    const lastUser = rescueLastUserIndex(messages);
-    // Without a readable chat there is no way to say which picture is this turn's,
-    // so nothing is allowed to be cut: a wrong guess here sends a request with no
-    // picture at all, and the backend answers that with an empty reply. Scrubbing
-    // is still safe, because it only removes text the preset stringified by mistake.
-    // The same holds for a turn that carries no picture at all: most turns are text
-    // only, and a feature that edits those requests has no business touching them.
-    if (options.knownTurn === false || parts.length === 0) {
-        let scrubbedOnly = 0;
-        const cleaned = [];
-        for (const message of messages) {
-            const scrubbedMessage = rescueScrubMessage(message);
-            if (scrubbedMessage !== message) {
-                scrubbedOnly += 1;
+    for (const list of [parts, originals, promptParts]) {
+        for (const part of list) {
+            if (rescueIsMediaPart(part)) {
+                turnPayloads.add(rescuePartPayload(part));
             }
-            if (Array.isArray(scrubbedMessage.content) && scrubbedMessage.content.length === 0) {
-                continue;
-            }
-            cleaned.push(scrubbedMessage);
         }
+    }
+    const scrubOnly = (skipped) => {
+        const cleaned = rescueScrubMessages(messages);
         RESCUE_STATE.rewrite = {
             removed: 0,
-            scrubbed: scrubbedOnly,
+            scrubbed: cleaned.scrubbed,
             attached: 0,
             strip,
             resend,
             turn: 0,
-            skipped: options.knownTurn === false ? 'unreadable-chat' : 'no-picture',
+            skipped: cleaned.scrubbed > 0 ? '' : skipped,
         };
-        if (scrubbedOnly === 0) {
+        if (cleaned.scrubbed === 0) {
             return init;
         }
         return Object.assign({}, init, {
-            body: JSON.stringify(Object.assign({}, payload, { messages: cleaned })),
+            body: JSON.stringify(Object.assign({}, payload, { messages: cleaned.messages })),
         });
+    };
+    // Without a readable chat there is no way to say which picture is this turn's,
+    // so nothing is allowed to be cut: a wrong guess here sends a request with no
+    // picture at all, and the backend answers that with an empty reply. Scrubbing
+    // is still safe, because it only removes text the preset stringified by mistake.
+    if (options.knownTurn === false) {
+        return scrubOnly('unreadable-chat');
     }
-    // A picture belongs to this turn when its bytes say so. Only when this turn is
-    // known to carry no picture at all does position speak instead: whatever sits on
-    // the last user message is then the only candidate, and cutting it would drop
-    // the one picture the host itself put there.
-    const isTurnPart = (part, index) => turnPayloads.has(rescuePartPayload(part))
-        || (turnPayloads.size === 0 && index === lastUser);
+    // The chat says the turn carries pictures, but none of them could be turned
+    // into something sendable. Sending the request as built is the only safe
+    // answer: cutting history now would leave it without the picture the reader
+    // actually attached, which is the empty-reply bug all over again.
+    if (turnCount > 0 && parts.length < turnCount) {
+        return scrubOnly('unreadable-media');
+    }
+    const lastUser = rescueLastUserIndex(messages);
+    // A preset (or a transport wrapper in front of this one) may have dropped the
+    // image-only user message altogether, leaving a body with no user turn at all.
+    // That is the shape a backend answers with nothing, so when this turn's bytes
+    // are known they get a user message of their own at the tail.
+    if (lastUser < 0 && !(resend && parts.length > 0)) {
+        return scrubOnly('no-user');
+    }
+    const lastMessage = lastUser >= 0 ? messages[lastUser] : null;
+    const lastMedia = lastMessage ? rescueMediaPartsOf(lastMessage) : [];
+    const lastKnown = lastMedia.filter((part) => turnPayloads.has(rescuePartPayload(part))).length;
+    const lastHasText = lastMessage ? rescueMessageHasText(lastMessage) : false;
 
     let otherParts = 0;
-    let turnInBody = 0;
-    for (let index = 0; index < messages.length; index += 1) {
-        const message = messages[index];
-        if (!message || !Array.isArray(message.content)) {
-            continue;
-        }
-        for (const part of message.content) {
-            if (!rescueIsMediaPart(part)) {
-                continue;
-            }
-            if (isTurnPart(part, index)) {
-                turnInBody += 1;
+    let knownInBody = 0;
+    for (const message of messages) {
+        for (const part of rescueMediaPartsOf(message)) {
+            if (turnPayloads.has(rescuePartPayload(part))) {
+                knownInBody += 1;
             } else {
                 otherParts += 1;
             }
         }
     }
-    if (strip && otherParts > 0 && turnInBody === 0 && !resend) {
+    // 补图关着、本轮的图又不在请求里：切图会把它一起切掉。请求原样发出，
+    // 并告诉读者为什么；判断依据是“本轮有图但请求里认不出”，不是最后一条
+    // 消息上有没有图，因为那张图同样可能是历史。
+    if (strip && !resend && parts.length > 0 && knownInBody === 0) {
         hintRescueSplit();
+        RESCUE_STATE.rewrite = {
+            removed: 0,
+            scrubbed: 0,
+            attached: 0,
+            strip,
+            resend,
+            turn: 0,
+            skipped: 'lost-picture',
+        };
         return init;
     }
+    const keepPart = (part, index) => {
+        if (!strip || !rescueIsMediaPart(part)) {
+            return true;
+        }
+        if (turnPayloads.has(rescuePartPayload(part))) {
+            return true;
+        }
+        if (index !== lastUser) {
+            return false;
+        }
+        // The last user message is the only place a picture may be this turn's in
+        // another encoding, so it is the only place a guess is allowed.
+        if (resend && parts.length > 0) {
+            // Resending puts the known pictures on that message; an unknown one can
+            // go, unless it is all the message has left.
+            return knownInBody > 0 && !lastHasText && lastKnown === 0;
+        }
+        if (parts.length === 0) {
+            // A genuinely text-only turn: history goes, the message itself stays.
+            return !lastHasText && lastKnown === 0;
+        }
+        // 补图 off: the unknown picture may be this turn's, keep it while nothing
+        // else proves otherwise; cut it only when the message survives without it.
+        return knownInBody === 0 || (!lastHasText && lastKnown === 0);
+    };
 
     let next = messages;
     let removed = 0;
     if (strip && otherParts > 0) {
-        const stripped = rescueStripMediaParts(messages, isTurnPart);
+        const stripped = rescueStripMediaParts(messages, keepPart);
         next = stripped.messages;
         removed = stripped.removed;
     }
-    const scrubbedMessages = [];
-    let scrubbed = 0;
-    for (const message of next) {
-        const cleaned = rescueScrubMessage(message);
-        if (cleaned === message) {
-            scrubbedMessages.push(message);
-            continue;
-        }
-        scrubbed += 1;
-        if (Array.isArray(cleaned.content) && cleaned.content.length === 0) {
-            continue;
-        }
-        scrubbedMessages.push(cleaned);
-    }
-    next = scrubbedMessages;
+    const cleaned = rescueScrubMessages(next);
+    next = cleaned.messages;
+    const scrubbed = cleaned.scrubbed;
 
     let attached = 0;
-    if (resend && parts.length > 0 && turnInBody === 0) {
+    if (resend && parts.length > 0 && knownInBody === 0) {
         const index = rescueLastUserIndex(next);
         const tail = next.length > 0 ? next[next.length - 1] : null;
         const tailRole = tail && typeof tail.role === 'string' ? tail.role : '';
@@ -4734,15 +4866,36 @@ function rescueInjectInit(init, turnParts, opts) {
         }
         attached = parts.length;
     }
+    const turn = knownInBody + attached;
+    const untouched = removed === 0 && scrubbed === 0 && attached === 0;
     RESCUE_STATE.rewrite = {
         removed,
         scrubbed,
         attached,
         strip,
         resend,
-        turn: turnInBody + attached,
+        turn,
+        skipped: untouched
+            ? (parts.length === 0 && turnCount === 0 ? 'no-picture' : '')
+            : '',
     };
-    if (removed === 0 && scrubbed === 0 && attached === 0) {
+    if (untouched) {
+        return init;
+    }
+    // A strip that emptied the last user turn, or cut every picture of a turn that
+    // had one, produces the empty reply this feature must never cause. Such a
+    // rewrite is thrown away and the body goes out exactly as the preset built it.
+    if (!rescueRequestUsable(messages, next, turnPayloads, turn)) {
+        log('the rewritten request would have no content, sending it as built');
+        RESCUE_STATE.rewrite = {
+            removed: 0,
+            scrubbed: 0,
+            attached: 0,
+            strip,
+            resend,
+            turn: 0,
+            skipped: 'empty-request',
+        };
         return init;
     }
     return Object.assign({}, init, {
@@ -4787,6 +4940,21 @@ function rescueBodyTurnParts(bodyText) {
     }
 }
 
+/** How many media parts the whole outgoing body carries, across every message. */
+function rescueBodyMediaCount(bodyText) {
+    try {
+        const payload = JSON.parse(bodyText);
+        const messages = payload && Array.isArray(payload.messages) ? payload.messages : [];
+        let count = 0;
+        for (const message of messages) {
+            count += rescueMediaPartsOf(message).length;
+        }
+        return count;
+    } catch (error) {
+        return 0;
+    }
+}
+
 /**
  * The fetch wrapper itself.
  *
@@ -4798,6 +4966,8 @@ async function runMediaRescue(originalFetch, input, init) {
     let usable = false;
     let carried = false;
     let chatCarried = false;
+    let chatReadable = false;
+    let bodyMedia = 0;
     let strip = true;
     let resend = true;
     try {
@@ -4812,22 +4982,33 @@ async function runMediaRescue(originalFetch, input, init) {
         // being sent, even when the prompt-ready event never reached us: whatever
         // a preset put in there (file paths, most likely) has to be inlined here.
         if (usable && !RESCUE_STATE.ready) {
+            bodyMedia = rescueBodyMediaCount(init.body);
             carried = rescueBodyTurnParts(init.body).length > 0;
             // A preset may also stringify the picture away before the body exists,
             // and then the request itself proves nothing. The saved chat still names
             // this turn's files, so it decides whether the turn is worth repairing.
             const chatTurn = rescueTurnFromChat();
-            chatCarried = !carried && Array.isArray(chatTurn) && chatTurn.length > 0;
+            chatReadable = Array.isArray(chatTurn);
+            chatCarried = !carried && chatReadable && chatTurn.length > 0;
         }
     } catch (error) {
         usable = false;
     }
-    if (!usable || (!RESCUE_STATE.ready && !carried && !chatCarried)) {
+    // A text-only turn still has to lose the pictures of earlier turns, so a
+    // readable chat with any media left in the body is worth one look even when
+    // this turn itself carries nothing.
+    if (!usable || (!RESCUE_STATE.ready && !carried && !chatCarried
+        && !(strip && chatReadable && bodyMedia > 0))) {
         return originalFetch.call(this, input, init);
     }
 
+    const promptParts = Array.isArray(RESCUE_STATE.parts) ? RESCUE_STATE.parts.slice() : [];
     RESCUE_STATE.ready = false;
     const age = Date.now() - RESCUE_STATE.at;
+    // The prompt-ready stash is the only copy of this turn's media in the exact
+    // encoding the host put in the prompt. It identifies a picture that a preset
+    // recompressed, so it is passed along even when the chat's own file is used.
+    const knownParts = promptParts.length > 0 && age <= RESCUE_TTL_MS ? promptParts : [];
     // The saved chat is the authority on what this turn carries: a preset may
     // already have stringified the media array by the time the body exists, and
     // then the prompt holds no image part to capture at all. The chat entry still
@@ -4862,7 +5043,14 @@ async function runMediaRescue(originalFetch, input, init) {
     let nextInit = init;
     try {
         RESCUE_STATE.rewrite = null;
-        nextInit = rescueInjectInit(init, parts, { strip, resend, originalParts, knownTurn });
+        nextInit = rescueInjectInit(init, parts, {
+            strip,
+            resend,
+            originalParts,
+            knownParts,
+            knownTurn,
+            turnCount: originalParts.length,
+        });
         if (RESCUE_STATE.rewrite) {
             turn = RESCUE_STATE.rewrite.turn === undefined
                 ? RESCUE_STATE.rewrite.attached
@@ -4910,6 +5098,9 @@ async function runMediaRescue(originalFetch, input, init) {
         parts: parts.length,
         all,
         turn,
+        removed: RESCUE_STATE.rewrite ? RESCUE_STATE.rewrite.removed : 0,
+        scrubbed: RESCUE_STATE.rewrite ? RESCUE_STATE.rewrite.scrubbed : 0,
+        attached: RESCUE_STATE.rewrite ? RESCUE_STATE.rewrite.attached : 0,
         skipped: RESCUE_STATE.rewrite && RESCUE_STATE.rewrite.skipped
             ? RESCUE_STATE.rewrite.skipped
             : '',
