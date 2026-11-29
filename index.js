@@ -49,7 +49,7 @@ export const LEGACY_MODULE_NAME = 'edit-paste-image';
 export const DEBUG_PREFIX = '[ImagePlus] ';
 
 /** Reported in the console and the settings drawer; kept in step with manifest.json. */
-export const EXTENSION_VERSION = '1.16.2';
+export const EXTENSION_VERSION = '1.16.3';
 
 /** Hard cap for a single pasted image (25 MB). */
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -223,6 +223,11 @@ const DEFAULT_SETTINGS = {
      * picture the reader attached cannot be sent at all).
      */
     resend_media: true,
+    /**
+     * Cuts every picture that is not this turn's (default on: a rebuilt prompt
+     * otherwise carries every picture of the chat, at real token cost).
+     */
+    only_this_turn: true,
     /** Off by default: this extension's notices are already quiet, but a reader can silence them. */
     mute_notifications: false,
 };
@@ -287,6 +292,9 @@ export function getSettings() {
     }
     if (typeof settings.resend_media !== 'boolean') {
         settings.resend_media = DEFAULT_SETTINGS.resend_media;
+    }
+    if (typeof settings.only_this_turn !== 'boolean') {
+        settings.only_this_turn = DEFAULT_SETTINGS.only_this_turn;
     }
     if (typeof settings.mute_notifications !== 'boolean') {
         settings.mute_notifications = DEFAULT_SETTINGS.mute_notifications;
@@ -4181,6 +4189,8 @@ const RESCUE_STATE = {
     at: 0,
     last: null,
     rewrite: null,
+    /** Set once the two switches contradict each other, so the toast shows once. */
+    hintedSplit: false,
 };
 
 /** The URL a fetch first argument points at, as a plain string. */
@@ -4291,17 +4301,34 @@ function rescueCollectTurn(messages) {
  * is rejected by some backends, and the note re-attached afterwards already
  * explains the turn.
  */
-function rescueStripMediaParts(messages) {
+/** The payload a media part carries, cut to the length every comparison uses. */
+function rescuePartPayload(part) {
+    return rescuePayloadOf(part).slice(0, RESCUE_DEDUPE_CHARS);
+}
+
+/**
+ * Drops the media parts that are not this turn's.
+ *
+ * `isTurnPart(part, messageIndex)` decides which ones stay; the caller owns the
+ * definition of "this turn", so this helper only applies it. A message that is
+ * left with no parts at all is dropped from the body, which is what a rebuilt
+ * request expects: the picture's message disappears with the picture.
+ * @param {Array} messages the body's message list
+ * @param {Function} isTurnPart predicate over (part, index)
+ * @returns {{messages: Array, removed: number}} the new list and how many parts went
+ */
+function rescueStripMediaParts(messages, isTurnPart) {
     const kept = [];
     let removed = 0;
-    for (const message of messages) {
+    for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
         if (!message || !Array.isArray(message.content)) {
             kept.push(message);
             continue;
         }
         const content = [];
         for (const part of message.content) {
-            if (rescueIsMediaPart(part)) {
+            if (rescueIsMediaPart(part) && !isTurnPart(part, index)) {
                 removed += 1;
                 continue;
             }
@@ -4543,64 +4570,152 @@ async function rescueMaterializeParts(parts) {
     return out;
 }
 
-function rescueInjectInit(init, turnParts) {
+/**
+ * Rewrites the outgoing body so it carries this turn's pictures and nothing else.
+ *
+ * The two switches are independent on purpose:
+ *  - `strip` (只送本轮) cuts every picture that is not this turn's;
+ *  - `resend` (补图) puts this turn's pictures back when the request lost them.
+ * The pictures of the last user message always count as this turn's, whatever
+ * form they are in, so a preset that kept them cannot have them cut by mistake;
+ * matching by payload covers a preset that moved them into another message.
+ *
+ * One combination cannot be honoured: the request has lost this turn's pictures
+ * and other turns' pictures are still in it, while `resend` is off. Stripping
+ * there would send a request with no picture at all, which looks exactly like
+ * the bug this feature exists to fix, so that request goes out as built and a
+ * one-time toast says why.
+ * @param {Object} init the fetch init of the generation request
+ * @param {Array} turnParts this turn's media parts
+ * @param {{strip?: boolean, resend?: boolean, originalParts?: Array}} [opts]
+ * @returns {Object} the init to forward, unchanged when nothing had to change
+ */
+function rescueInjectInit(init, turnParts, opts) {
+    const options = opts || {};
     const parts = Array.isArray(turnParts) ? turnParts : [];
+    const strip = options.strip !== false;
+    const resend = options.resend !== false;
+    const originals = Array.isArray(options.originalParts) ? options.originalParts : parts;
     const payload = JSON.parse(init.body);
     if (!payload || typeof payload !== 'object' || !Array.isArray(payload.messages)) {
         return init;
     }
-    const stripped = rescueStripMediaParts(payload.messages);
-    const messages = [];
+    const messages = payload.messages;
+    const turnPayloads = new Set();
+    for (const part of parts) {
+        turnPayloads.add(rescuePartPayload(part));
+    }
+    for (const part of originals) {
+        turnPayloads.add(rescuePartPayload(part));
+    }
+    const lastUser = rescueLastUserIndex(messages);
+    // A picture belongs to this turn when its bytes say so. Only when this turn is
+    // known to carry no picture at all does position speak instead: whatever sits on
+    // the last user message is then the only candidate, and cutting it would drop
+    // the one picture the host itself put there.
+    const isTurnPart = (part, index) => turnPayloads.has(rescuePartPayload(part))
+        || (turnPayloads.size === 0 && index === lastUser);
+
+    let otherParts = 0;
+    let turnInBody = 0;
+    for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
+        if (!message || !Array.isArray(message.content)) {
+            continue;
+        }
+        for (const part of message.content) {
+            if (!rescueIsMediaPart(part)) {
+                continue;
+            }
+            if (isTurnPart(part, index)) {
+                turnInBody += 1;
+            } else {
+                otherParts += 1;
+            }
+        }
+    }
+    if (strip && otherParts > 0 && turnInBody === 0 && (!resend || parts.length === 0)) {
+        hintRescueSplit();
+        return init;
+    }
+
+    let next = messages;
+    let removed = 0;
+    if (strip && otherParts > 0) {
+        const stripped = rescueStripMediaParts(messages, isTurnPart);
+        next = stripped.messages;
+        removed = stripped.removed;
+    }
+    const scrubbedMessages = [];
     let scrubbed = 0;
-    for (const message of stripped.messages) {
-        const next = rescueScrubMessage(message);
-        if (next === message) {
-            messages.push(message);
+    for (const message of next) {
+        const cleaned = rescueScrubMessage(message);
+        if (cleaned === message) {
+            scrubbedMessages.push(message);
             continue;
         }
         scrubbed += 1;
-        if (Array.isArray(next.content) && next.content.length === 0) {
+        if (Array.isArray(cleaned.content) && cleaned.content.length === 0) {
             continue;
         }
-        messages.push(next);
+        scrubbedMessages.push(cleaned);
     }
-    if (parts.length === 0) {
-        if (stripped.removed === 0 && scrubbed === 0) {
-            return init;
-        }
-        RESCUE_STATE.rewrite = { removed: stripped.removed, scrubbed, attached: 0 };
-        return Object.assign({}, init, {
-            body: JSON.stringify(Object.assign({}, payload, { messages })),
-        });
-    }
-    const tail = messages.length > 0 ? messages[messages.length - 1] : null;
-    const tailRole = tail && typeof tail.role === 'string' ? tail.role : '';
-    const appendAtTail = tailRole === 'tool' || tailRole === 'function';
-    const index = rescueLastUserIndex(messages);
-    let content = [];
+    next = scrubbedMessages;
 
-    if (index >= 0 && !appendAtTail) {
-        const target = messages[index];
-        const text = Array.isArray(target.content) ? '' : String(target.content || '');
-        content = Array.isArray(target.content)
-            ? target.content.slice()
-            : (text ? [{ type: 'text', text }] : []);
+    let attached = 0;
+    if (resend && parts.length > 0 && turnInBody === 0) {
+        const index = rescueLastUserIndex(next);
+        const tail = next.length > 0 ? next[next.length - 1] : null;
+        const tailRole = tail && typeof tail.role === 'string' ? tail.role : '';
+        const appendAtTail = tailRole === 'tool' || tailRole === 'function';
+        let content = [];
+        if (index >= 0 && !appendAtTail) {
+            const target = next[index];
+            const text = Array.isArray(target.content) ? '' : String(target.content || '');
+            content = Array.isArray(target.content)
+                ? target.content.slice()
+                : (text ? [{ type: 'text', text }] : []);
+        }
+        for (const part of parts) {
+            content.push(part);
+        }
+        const pushesNewMessage = index < 0 || appendAtTail;
+        // Merging into a message the preset wrote needs no words of its own: the
+        // pictures simply join what the reader already said. Only a message this
+        // function creates says what it is.
+        if (pushesNewMessage && !rescueHasNote(content)) {
+            content.push({ type: 'text', text: rescueTurnNote(parts.length) });
+        }
+        if (index >= 0 && !appendAtTail) {
+            next[index] = Object.assign({}, next[index], { content });
+        } else {
+            next.push({ role: 'user', content });
+        }
+        attached = parts.length;
     }
-    for (const part of parts) {
-        content.push(part);
+    RESCUE_STATE.rewrite = {
+        removed,
+        scrubbed,
+        attached,
+        strip,
+        resend,
+        turn: turnInBody + attached,
+    };
+    if (removed === 0 && scrubbed === 0 && attached === 0) {
+        return init;
     }
-    if (!rescueHasNote(content)) {
-        content.push({ type: 'text', text: rescueTurnNote(parts.length) });
-    }
-    if (index >= 0 && !appendAtTail) {
-        messages[index] = Object.assign({}, messages[index], { content });
-    } else {
-        messages.push({ role: 'user', content });
-    }
-    RESCUE_STATE.rewrite = { removed: stripped.removed, scrubbed, attached: parts.length };
     return Object.assign({}, init, {
-        body: JSON.stringify(Object.assign({}, payload, { messages })),
+        body: JSON.stringify(Object.assign({}, payload, { messages: next })),
     });
+}
+
+/** Says once that the two switches leave no picture to send, instead of sending none. */
+function hintRescueSplit() {
+    if (RESCUE_STATE.hintedSplit) {
+        return;
+    }
+    RESCUE_STATE.hintedSplit = true;
+    notify('warning', 'This turn pictures are missing from the request and putting them back is off, so it was sent exactly as the preset built it.');
 }
 
 /**
@@ -4641,8 +4756,14 @@ function rescueBodyTurnParts(bodyText) {
 async function runMediaRescue(originalFetch, input, init) {
     let usable = false;
     let carried = false;
+    let chatCarried = false;
+    let strip = true;
+    let resend = true;
     try {
-        usable = getSettings().resend_media
+        const settings = getSettings();
+        strip = settings.only_this_turn !== false;
+        resend = settings.resend_media !== false;
+        usable = (strip || resend)
             && Boolean(init)
             && typeof init.body === 'string'
             && RESCUE_GENERATE_RE.test(rescueRequestUrl(input));
@@ -4651,11 +4772,15 @@ async function runMediaRescue(originalFetch, input, init) {
         // a preset put in there (file paths, most likely) has to be inlined here.
         if (usable && !RESCUE_STATE.ready) {
             carried = rescueBodyTurnParts(init.body).length > 0;
+            // A preset may also stringify the picture away before the body exists,
+            // and then the request itself proves nothing. The saved chat still names
+            // this turn's files, so it decides whether the turn is worth repairing.
+            chatCarried = !carried && rescueTurnFromChat().length > 0;
         }
     } catch (error) {
         usable = false;
     }
-    if (!usable || (!RESCUE_STATE.ready && !carried)) {
+    if (!usable || (!RESCUE_STATE.ready && !carried && !chatCarried)) {
         return originalFetch.call(this, input, init);
     }
 
@@ -4680,6 +4805,10 @@ async function runMediaRescue(originalFetch, input, init) {
     if (parts.length === 0) {
         parts = rescueBodyTurnParts(init.body);
     }
+    // The inlined bytes are this turn's identity, not only its payload: even with
+    // 补图 off they are what tells the strip which picture the request may keep, and
+    // a preset is free to hand the same picture over as a path or as base64.
+    const originalParts = parts.slice();
     try {
         parts = await rescueMaterializeParts(parts);
     } catch (error) {
@@ -4690,13 +4819,18 @@ async function runMediaRescue(originalFetch, input, init) {
     let nextInit = init;
     try {
         RESCUE_STATE.rewrite = null;
-        nextInit = rescueInjectInit(init, parts);
+        nextInit = rescueInjectInit(init, parts, { strip, resend, originalParts });
         if (RESCUE_STATE.rewrite) {
-            turn = RESCUE_STATE.rewrite.attached;
+            turn = RESCUE_STATE.rewrite.turn === undefined
+                ? RESCUE_STATE.rewrite.attached
+                : RESCUE_STATE.rewrite.turn;
             log('kept ' + turn + ' media part(s) of this turn, took out '
                 + RESCUE_STATE.rewrite.removed + ' from other turns'
                 + (RESCUE_STATE.rewrite.scrubbed > 0
                     ? ', cleaned ' + RESCUE_STATE.rewrite.scrubbed + ' stringified message(s)'
+                    : '')
+                + (resend && RESCUE_STATE.rewrite.attached > 0
+                    ? ', put ' + RESCUE_STATE.rewrite.attached + ' back'
                     : '')
                 + (fromChat ? ' (read from the chat)' : ''));
         }
@@ -4913,7 +5047,8 @@ function installMediaRescue() {
 /** Remembers this turn's media when the host says the prompt is ready. */
 function captureRescueTurn(eventData) {
     try {
-        if (!getSettings().resend_media) {
+        const settings = getSettings();
+        if (!settings.resend_media && !settings.only_this_turn) {
             RESCUE_STATE.ready = false;
             RESCUE_STATE.parts = [];
             return;
@@ -4954,10 +5089,13 @@ function installMediaRescueHooks() {
 
 /** Console answer for "did the pictures go back out?". */
 function mediaRescueReport() {
+    const settings = getSettings();
     return {
         installed: RESCUE_STATE.installed,
         waiting: RESCUE_STATE.ready,
         stashed: RESCUE_STATE.parts.length,
+        resend: settings.resend_media,
+        onlyThisTurn: settings.only_this_turn,
         last: RESCUE_STATE.last,
     };
 }
@@ -5052,10 +5190,17 @@ function renderSettingsPanel() {
         '      <input id="tt_editpaste_resend_media" type="checkbox">' +
         '      <span data-i18n="Put the pictures of this turn back after the preset rebuilds the request">预设重建请求后，把本轮的图片补回去</span>' +
         '    </label>' +
-        '    <small data-i18n="Some presets rebuild the request from scratch and leave your pictures behind, so the model never receives them. With this on, the pictures of the current turn are taken out of the outgoing body and put back on the last user message, with one short note. Turn it off to send exactly what the preset built.">' +
+        '    <small data-i18n="Some presets rebuild the request from scratch and leave your pictures behind, so the model never receives them. With this on, the pictures of this turn are put back on the last user message whenever the request lost them, with one short note. Turn it off to send exactly what the preset built.">' +
         '    有些预设会把请求整个重新拼一遍，你附上的图片因此不见，模型也就看不到。' +
-        '    打开后，插件会把本轮的图片从请求里取出、重新放回最后一条用户消息，并附一句简短说明。' +
+        '    打开后，只要请求里缺了本轮的图片，插件就会把它放回最后一条用户消息，并附一句简短说明。' +
         '    关掉就完全按照预设拼出来的内容发送。</small>' +
+        '    <label class="checkbox_label" for="tt_editpaste_only_this_turn">' +
+        '      <input id="tt_editpaste_only_this_turn" type="checkbox">' +
+        '      <span data-i18n="Only the pictures of this turn may go out">只送出这一轮的图片</span>' +
+        '    </label>' +
+        '    <small data-i18n="Every older picture is cut from the request before it is sent, so a long chat does not pay for the same pictures again and again. The chat itself keeps all of them. Turn this off to send the whole history as the host built it.">' +
+        '    送出前会把更早轮次的图片从请求里剪掉，长对话不用为同一批图反复付 token。' +
+        '    聊天记录里的图片<strong>不会被删掉</strong>。关掉就按宿主原本拼好的历史发送。</small>' +
         '    <hr>' +
         '    <label class="checkbox_label" for="tt_editpaste_mute">' +
         '      <input id="tt_editpaste_mute" type="checkbox">' +
@@ -5080,6 +5225,7 @@ function renderSettingsPanel() {
     const viewerDownloadInput = block.querySelector('#tt_editpaste_viewer_download');
     const collapseMediaInput = block.querySelector('#tt_editpaste_collapse_media');
     const resendMediaInput = block.querySelector('#tt_editpaste_resend_media');
+    const onlyThisTurnInput = block.querySelector('#tt_editpaste_only_this_turn');
     const muteInput = block.querySelector('#tt_editpaste_mute');
 
     enabledInput.checked = settings.enabled;
@@ -5093,6 +5239,7 @@ function renderSettingsPanel() {
     viewerDownloadInput.checked = settings.viewer_download_button;
     collapseMediaInput.checked = settings.collapse_media_bars;
     resendMediaInput.checked = settings.resend_media;
+    onlyThisTurnInput.checked = settings.only_this_turn;
     muteInput.checked = settings.mute_notifications;
 
     const syncCompressionInputs = () => {
@@ -5166,6 +5313,10 @@ function renderSettingsPanel() {
     });
     resendMediaInput.addEventListener('change', () => {
         settings.resend_media = resendMediaInput.checked;
+        persist();
+    });
+    onlyThisTurnInput.addEventListener('change', () => {
+        settings.only_this_turn = onlyThisTurnInput.checked;
         persist();
     });
 }
