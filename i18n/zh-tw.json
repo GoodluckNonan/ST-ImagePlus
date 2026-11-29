@@ -54,11 +54,5 @@
   "Folded ${0} image(s).": "已折疊 ${0} 張圖片。",
   "Unfolded ${0} image(s).": "已展開 ${0} 張圖片。",
   "Silence every popup and toast from this extension": "停用全部彈窗提示",
-  "The fold count in the wand menu, saving an image and deleting one all report through a popup. Silencing here stops all of them; the features themselves keep working.": "魔杖的折疊／展開張數、儲存圖片、刪除圖片這些提示會一起靜音。只是不再通知，功能照常生效。",
-  "Put the pictures of this turn back after the preset rebuilds the request": "預設重建請求後，把本輪的圖片補回去",
-  "All ${0} / this turn ${1}": "全量 ${0} / 本輪 ${1}",
-  "Some presets rebuild the request from scratch and leave your pictures behind, so the model never receives them. With this on, the pictures of this turn are put back on the last user message whenever the request lost them, with one short note. Turn it off to send exactly what the preset built.": "有些預設會把請求整個重新拼一遍，你附上的圖片因此不見，模型也就看不到。打開後，只要請求裡缺了本輪的圖片，外掛就會把它放回最後一則使用者訊息，並附一句簡短說明。關掉就完全按照預設拼出來的內容送出。",
-  "Only the pictures of this turn may go out": "只送出這一輪的圖片",
-  "Every older picture is cut from the request before it is sent, so a long chat does not pay for the same pictures again and again. The chat itself keeps all of them. Turn this off to send the whole history as the host built it.": "送出前會把更早輪次的圖片從請求裡剪掉，長對話不用為同一批圖反覆付 token。聊天記錄裡的圖片不會被刪掉。關掉就按宿主原本拼好的歷史送出。",
-  "This turn pictures are missing from the request and putting them back is off, so it was sent exactly as the preset built it.": "本輪的圖片不在請求裡，而「補圖」是關的，所以這次完全按照預設拼出來的內容送出。"
+  "The fold count in the wand menu, saving an image and deleting one all report through a popup. Silencing here stops all of them; the features themselves keep working.": "魔杖的折疊／展開張數、儲存圖片、刪除圖片這些提示會一起靜音。只是不再通知，功能照常生效。"
 }

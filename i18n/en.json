@@ -54,11 +54,5 @@
   "Folded ${0} image(s).": "Folded ${0} image(s).",
   "Unfolded ${0} image(s).": "Unfolded ${0} image(s).",
   "Silence every popup and toast from this extension": "Silence every popup and toast from this extension",
-  "The fold count in the wand menu, saving an image and deleting one all report through a popup. Silencing here stops all of them; the features themselves keep working.": "The fold count in the wand menu, saving an image and deleting one all report through a popup. Silencing here stops all of them; the features themselves keep working.",
-  "Put the pictures of this turn back after the preset rebuilds the request": "Put the pictures of this turn back after the preset rebuilds the request",
-  "All ${0} / this turn ${1}": "All ${0} / this turn ${1}",
-  "Some presets rebuild the request from scratch and leave your pictures behind, so the model never receives them. With this on, the pictures of this turn are put back on the last user message whenever the request lost them, with one short note. Turn it off to send exactly what the preset built.": "Some presets rebuild the request from scratch and leave your pictures behind, so the model never receives them. With this on, the pictures of this turn are put back on the last user message whenever the request lost them, with one short note. Turn it off to send exactly what the preset built.",
-  "Only the pictures of this turn may go out": "Only the pictures of this turn may go out",
-  "Every older picture is cut from the request before it is sent, so a long chat does not pay for the same pictures again and again. The chat itself keeps all of them. Turn this off to send the whole history as the host built it.": "Every older picture is cut from the request before it is sent, so a long chat does not pay for the same pictures again and again. The chat itself keeps all of them. Turn this off to send the whole history as the host built it.",
-  "This turn pictures are missing from the request and putting them back is off, so it was sent exactly as the preset built it.": "This turn pictures are missing from the request and putting them back is off, so it was sent exactly as the preset built it."
+  "The fold count in the wand menu, saving an image and deleting one all report through a popup. Silencing here stops all of them; the features themselves keep working.": "The fold count in the wand menu, saving an image and deleting one all report through a popup. Silencing here stops all of them; the features themselves keep working."
 }
